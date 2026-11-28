@@ -1,5 +1,6 @@
 // Income, expenses, transfers and the contacts they name.
 import { all, getBooks, one, run } from './db';
+import { empty, insertValues, join, raw, set, sql, type Sql } from './sql';
 import { assertUnlocked, getSettings } from './settings';
 import { TAX_CODE_MAP, isTaxCode, lineRateOr, taxCodeOr, taxFromInclusive, type TaxCode } from '../src/shared/tax';
 import { countryProfile, defaultLineRate } from '../src/shared/countries';
@@ -76,7 +77,7 @@ const DATE = /^\d{4}-\d{2}-\d{2}$/;
 export const NOT_PNL = ['tax', 'owner', 'loan', 'asset'];
 export const OFF_BAS = ['tax', 'owner', 'loan'];
 
-const SELECT_COLUMNS = `
+const SELECT_COLUMNS = raw(`
   e.id, e.date, e.kind, e.amount, e.memo,
   e.account_id AS accountId, a.name AS accountName,
   e.to_account_id AS toAccountId, ta.name AS toAccountName,
@@ -89,62 +90,47 @@ const SELECT_COLUMNS = `
   e.invoice_id AS invoiceId, inv.number AS invoiceNumber, inv.doc_type AS invoiceType,
   c.class AS categoryClass, (c.kind IS NOT NULL AND c.kind <> e.kind) AS refund, e.rec_id AS recId, e.to_rec_id AS toRecId, e.schedule_id AS scheduleId,
   (SELECT COUNT(*) FROM attachments x WHERE x.entry_id = e.id) AS attachments, e.updated_at AS updatedAt,
-  (SELECT COUNT(*) FROM entry_splits s WHERE s.entry_id = e.id) AS splitCount`;
+  (SELECT COUNT(*) FROM entry_splits s WHERE s.entry_id = e.id) AS splitCount`);
 
-const JOINS = `
+const JOINS = raw(`
   JOIN accounts a ON a.id = e.account_id
   LEFT JOIN accounts ta ON ta.id = e.to_account_id
   LEFT JOIN categories c ON c.id = e.category_id
   LEFT JOIN contacts ct ON ct.id = e.contact_id
-  LEFT JOIN invoices inv ON inv.id = e.invoice_id`;
+  LEFT JOIN invoices inv ON inv.id = e.invoice_id`);
 
 const TABLE_COLS = {
-  id: 'e.id', kind: 'e.kind', category: 'e.category_id', contact: 'e.contact_id', date: 'e.date',
-  memo: 'e.memo', contactName: 'ct.name', categoryName: 'c.name', amount: 'e.amount',
+  id: raw('e.id'), kind: raw('e.kind'), category: raw('e.category_id'), contact: raw('e.contact_id'), date: raw('e.date'),
+  memo: raw('e.memo'), contactName: raw('ct.name'), categoryName: raw('c.name'), amount: raw('e.amount'),
 };
 // The same filters, applied to the register CTE's output columns.
 const REGISTER_COLS: typeof TABLE_COLS = {
-  id: 'bal.id', kind: 'kind', category: 'categoryId', contact: 'contactId', date: 'date',
-  memo: 'memo', contactName: 'contactName', categoryName: 'categoryName', amount: 'amount',
+  id: raw('bal.id'), kind: raw('kind'), category: raw('categoryId'), contact: raw('contactId'), date: raw('date'),
+  memo: raw('memo'), contactName: raw('contactName'), categoryName: raw('categoryName'), amount: raw('amount'),
 };
 
-function filters(q: EntryQuery, col = TABLE_COLS) {
-  const where: string[] = [];
-  const args: any[] = [];
-  if (q.kind) {
-    where.push(`${col.kind} = ?`);
-    args.push(q.kind);
-  }
+/** The query's filters as a WHERE clause (nothing when there are none). */
+function filters(q: EntryQuery, col = TABLE_COLS): Sql {
+  const where: Sql[] = [];
+  if (q.kind) where.push(sql`${col.kind} = ${q.kind}`);
+  // A split transaction is in each of its lines' categories.
   if (q.categoryId) {
-    // A split transaction is in each of its lines' categories.
-    where.push(`(${col.category} = ? OR EXISTS (SELECT 1 FROM entry_splits s WHERE s.entry_id = ${col.id} AND s.category_id = ?))`);
-    args.push(q.categoryId, q.categoryId);
+    where.push(sql`(${col.category} = ${q.categoryId}
+      OR EXISTS (SELECT 1 FROM entry_splits s WHERE s.entry_id = ${col.id} AND s.category_id = ${q.categoryId}))`);
   }
-  if (q.contactId) {
-    where.push(`${col.contact} = ?`);
-    args.push(q.contactId);
-  }
-  if (q.from && DATE.test(q.from)) {
-    where.push(`${col.date} >= ?`);
-    args.push(q.from);
-  }
-  if (q.to && DATE.test(q.to)) {
-    where.push(`${col.date} <= ?`);
-    args.push(q.to);
-  }
-  if (Number.isInteger(q.amount) && q.amount! > 0) {
-    where.push(`${col.amount} = ?`);
-    args.push(q.amount);
-  }
+  if (q.contactId) where.push(sql`${col.contact} = ${q.contactId}`);
+  if (q.from && DATE.test(q.from)) where.push(sql`${col.date} >= ${q.from}`);
+  if (q.to && DATE.test(q.to)) where.push(sql`${col.date} <= ${q.to}`);
+  if (Number.isInteger(q.amount) && q.amount! > 0) where.push(sql`${col.amount} = ${q.amount}`);
   const text = q.q?.trim();
   if (text) {
     const like = '%' + text.replace(/[\\%_]/g, (m) => '\\' + m) + '%';
-    where.push(`(${col.memo} LIKE ? ESCAPE '\\' OR ${col.contactName} LIKE ? ESCAPE '\\' OR ${col.categoryName} LIKE ? ESCAPE '\\'
+    const matches = (column: Sql) => sql`${column} LIKE ${like} ESCAPE '\\'`;
+    where.push(sql`(${matches(col.memo)} OR ${matches(col.contactName)} OR ${matches(col.categoryName)}
       OR EXISTS (SELECT 1 FROM entry_splits s JOIN categories sc ON sc.id = s.category_id
-                 WHERE s.entry_id = ${col.id} AND (s.memo LIKE ? ESCAPE '\\' OR sc.name LIKE ? ESCAPE '\\')))`);
-    args.push(like, like, like, like, like);
+                 WHERE s.entry_id = ${col.id} AND (${matches(raw('s.memo'))} OR ${matches(raw('sc.name'))})))`);
   }
-  return { where, args };
+  return where.length ? sql`WHERE ${join(where, ' AND ')}` : empty;
 }
 
 const withRefund = (r: any) => ({ ...r, refund: !!r.refund });
@@ -153,57 +139,55 @@ export function listEntries(q: EntryQuery) {
   const { db } = getBooks();
   const limit = Math.min(Math.max(Number(q.limit) || 100, 1), 1000);
   const offset = Math.max(Number(q.offset) || 0, 0);
-  const { where, args } = filters(q, q.accountId ? REGISTER_COLS : TABLE_COLS);
-  const whereSql = where.length ? 'WHERE ' + where.join(' AND ') : '';
+  const where = filters(q, q.accountId ? REGISTER_COLS : TABLE_COLS);
+  const page = sql`LIMIT ${limit} OFFSET ${offset}`;
 
   if (q.accountId) {
-    const acct = one<{ opening_balance: number }>(db, 'SELECT opening_balance FROM accounts WHERE id = ?', q.accountId);
+    const acct = one<{ opening_balance: number }>(db, sql`SELECT opening_balance FROM accounts WHERE id = ${q.accountId}`);
     if (!acct) throw new Error('That account no longer exists.');
     // Running balance is computed over every row in the account, before the
     // filters, so a filtered register still shows true balances.
-    const base = `
+    const base = sql`
       WITH reg AS (
         SELECT ${SELECT_COLUMNS},
           CASE
-            WHEN e.to_account_id = ?1 THEN e.amount
+            WHEN e.to_account_id = ${q.accountId} THEN e.amount
             WHEN e.kind = 'income' THEN e.amount
             ELSE -e.amount
           END AS signed
         FROM entries e ${JOINS}
-        WHERE e.account_id = ?1 OR e.to_account_id = ?1
+        WHERE e.account_id = ${q.accountId} OR e.to_account_id = ${q.accountId}
       ),
       bal AS (
-        SELECT reg.*, ?2 + SUM(signed) OVER (ORDER BY date, id ROWS UNBOUNDED PRECEDING) AS balance
+        SELECT reg.*, ${acct.opening_balance} + SUM(signed) OVER (ORDER BY date, id ROWS UNBOUNDED PRECEDING) AS balance
         FROM reg
       )`;
-    const head = [q.accountId, acct.opening_balance];
-    const rows = all(db, `${base} SELECT * FROM bal ${whereSql} ORDER BY date DESC, id DESC LIMIT ${limit} OFFSET ${offset}`,
-      ...head, ...args);
-    const agg = one<{ total: number; inflow: number; outflow: number }>(db,
-      `${base} SELECT COUNT(*) AS total,
-         COALESCE(SUM(CASE WHEN signed > 0 THEN signed END), 0) AS inflow,
-         COALESCE(SUM(CASE WHEN signed < 0 THEN -signed END), 0) AS outflow
-       FROM bal ${whereSql}`, ...head, ...args)!;
+    const rows = all(db, sql`${base} SELECT * FROM bal ${where} ORDER BY date DESC, id DESC ${page}`);
+    const agg = one<{ total: number; inflow: number; outflow: number }>(db, sql`
+      ${base} SELECT COUNT(*) AS total,
+        COALESCE(SUM(CASE WHEN signed > 0 THEN signed END), 0) AS inflow,
+        COALESCE(SUM(CASE WHEN signed < 0 THEN -signed END), 0) AS outflow
+      FROM bal ${where}`)!;
     return { rows: rows.map(withRefund), total: agg.total, inflow: agg.inflow, outflow: agg.outflow };
   }
 
-  const rows = all(db,
-    `SELECT ${SELECT_COLUMNS},
-       CASE e.kind WHEN 'income' THEN e.amount WHEN 'expense' THEN -e.amount ELSE 0 END AS signed
-     FROM entries e ${JOINS} ${whereSql}
-     ORDER BY e.date DESC, e.id DESC LIMIT ${limit} OFFSET ${offset}`, ...args);
-  const agg = one<{ total: number; inflow: number; outflow: number }>(db,
-    `SELECT COUNT(*) AS total,
-       COALESCE(SUM(CASE WHEN e.kind = 'income' THEN e.amount END), 0) AS inflow,
-       COALESCE(SUM(CASE WHEN e.kind = 'expense' THEN e.amount END), 0) AS outflow
-     FROM entries e ${JOINS} ${whereSql}`, ...args)!;
+  const rows = all(db, sql`
+    SELECT ${SELECT_COLUMNS},
+      CASE e.kind WHEN 'income' THEN e.amount WHEN 'expense' THEN -e.amount ELSE 0 END AS signed
+    FROM entries e ${JOINS} ${where}
+    ORDER BY e.date DESC, e.id DESC ${page}`);
+  const agg = one<{ total: number; inflow: number; outflow: number }>(db, sql`
+    SELECT COUNT(*) AS total,
+      COALESCE(SUM(CASE WHEN e.kind = 'income' THEN e.amount END), 0) AS inflow,
+      COALESCE(SUM(CASE WHEN e.kind = 'expense' THEN e.amount END), 0) AS outflow
+    FROM entries e ${JOINS} ${where}`)!;
   return { rows: rows.map(withRefund), total: agg.total, inflow: agg.inflow, outflow: agg.outflow };
 }
 
 function requireRow(table: string, id: unknown, what: string) {
   // Check before binding: tjs:sqlite doesn't treat an undefined param as NULL.
   if (typeof id !== 'number' || !Number.isInteger(id)) throw new Error(`Choose ${what}.`);
-  const row = one(getBooks().db, `SELECT * FROM ${table} WHERE id = ?`, id);
+  const row = one(getBooks().db, sql`SELECT * FROM ${raw(table)} WHERE id = ${id}`);
   if (!row) throw new Error(`Choose ${what}.`);
   return row;
 }
@@ -220,7 +204,7 @@ export function saveEntry(input: EntryInput) {
   const amount = Math.round(Number(input.amount));
   if (!Number.isFinite(amount) || amount <= 0) throw new Error('Enter an amount greater than zero.');
 
-  const existing = input.id ? one<any>(db, 'SELECT * FROM entries WHERE id = ?', input.id) : null;
+  const existing = input.id ? one<any>(db, sql`SELECT * FROM entries WHERE id = ${input.id}`) : null;
   if (input.id && !existing) throw new Error('That transaction no longer exists.');
   if (existing && input.updatedAt && input.updatedAt !== existing.updated_at) throw new Error(changedSince('transaction'));
   if (existing?.invoice_id) throw new Error('This is a payment on an invoice or bill. Change it from there.');
@@ -286,18 +270,16 @@ export function saveEntry(input: EntryInput) {
 
   // The id is kept out here: tjs:sqlite's transaction() needn't pass back what its function returns.
   let id = 0;
+  const row = {
+    date: input.date, kind, amount, account_id: account.id, to_account_id: toAccountId, category_id: categoryId,
+    contact_id: contactId, memo, tax_code: taxCode, tax_amount: taxAmount, tax_rate_id: taxRateId, tax_rate_ppm: taxRatePpm,
+  };
   db.transaction(() => {
     if (existing) {
-      run(db,
-        `UPDATE entries SET date = ?, kind = ?, amount = ?, account_id = ?, to_account_id = ?, category_id = ?,
-           contact_id = ?, memo = ?, tax_code = ?, tax_amount = ?, tax_rate_id = ?, tax_rate_ppm = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?`,
-        input.date, kind, amount, account.id, toAccountId, categoryId, contactId, memo, taxCode, taxAmount, taxRateId, taxRatePpm, existing.id);
+      run(db, sql`UPDATE entries SET ${set(row)}, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ${existing.id}`);
       id = existing.id;
     } else {
-      id = one<{ id: number }>(db,
-        `INSERT INTO entries (date, kind, amount, account_id, to_account_id, category_id, contact_id, memo, tax_code, tax_amount, tax_rate_id, tax_rate_ppm)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
-        input.date, kind, amount, account.id, toAccountId, categoryId, contactId, memo, taxCode, taxAmount, taxRateId, taxRatePpm)!.id;
+      id = one<{ id: number }>(db, sql`INSERT INTO entries ${insertValues(row)} RETURNING id`)!.id;
     }
     writeSplits(id, lines ?? []);
   })();
@@ -317,7 +299,7 @@ interface CategoryShare {
 
 /** Categories the entry already uses, which stay usable once archived. */
 function keptCategories(existing: any) {
-  const ids = all<{ id: number }>(getBooks().db, 'SELECT category_id AS id FROM entry_splits WHERE entry_id = ?', existing.id).map((r) => r.id);
+  const ids = all<{ id: number }>(getBooks().db, sql`SELECT category_id AS id FROM entry_splits WHERE entry_id = ${existing.id}`).map((r) => r.id);
   if (existing.category_id) ids.push(existing.category_id);
   return new Set(ids);
 }
@@ -369,32 +351,35 @@ function categoryShare(p: {
 /** Replaces an entry's split lines (none: it isn't split). */
 function writeSplits(entryId: number, lines: CategoryShare[]) {
   const { db } = getBooks();
-  const old = all<any>(db, 'SELECT * FROM entry_splits WHERE entry_id = ? ORDER BY sort, id', entryId);
+  const old = all<any>(db, sql`SELECT * FROM entry_splits WHERE entry_id = ${entryId} ORDER BY sort, id`);
   // Rewrite in place where a line is still there, so the change log shows what changed rather than all new lines.
   lines.forEach((l, i) => {
-    const vals = [i, l.categoryId, l.amount, l.taxCode, l.taxAmount, l.taxRatePpm, l.memo ?? null];
-    if (old[i]) run(db, 'UPDATE entry_splits SET sort = ?, category_id = ?, amount = ?, tax_code = ?, tax_amount = ?, tax_rate_ppm = ?, memo = ? WHERE id = ?', ...vals, old[i].id);
-    else run(db, 'INSERT INTO entry_splits (entry_id, sort, category_id, amount, tax_code, tax_amount, tax_rate_ppm, memo) VALUES (?, ?, ?, ?, ?, ?, ?, ?)', entryId, ...vals);
+    const row = {
+      sort: i, category_id: l.categoryId, amount: l.amount, tax_code: l.taxCode, tax_amount: l.taxAmount,
+      tax_rate_ppm: l.taxRatePpm, memo: l.memo ?? null,
+    };
+    if (old[i]) run(db, sql`UPDATE entry_splits SET ${set(row)} WHERE id = ${old[i].id}`);
+    else run(db, sql`INSERT INTO entry_splits ${insertValues({ entry_id: entryId, ...row })}`);
   });
-  for (const o of old.slice(lines.length)) run(db, 'DELETE FROM entry_splits WHERE id = ?', o.id);
+  for (const o of old.slice(lines.length)) run(db, sql`DELETE FROM entry_splits WHERE id = ${o.id}`);
 }
 
 /** A split transaction's lines, in order. */
 export function listSplits(entryId: number) {
-  return all(getBooks().db,
-    `SELECT s.id, s.category_id AS categoryId, c.name AS categoryName, s.amount, s.tax_code AS taxCode,
-            s.tax_amount AS taxAmount, s.tax_rate_ppm AS taxRatePpm, s.memo
-     FROM entry_splits s JOIN categories c ON c.id = s.category_id
-     WHERE s.entry_id = ? ORDER BY s.sort, s.id`, entryId);
+  return all(getBooks().db, sql`
+    SELECT s.id, s.category_id AS categoryId, c.name AS categoryName, s.amount, s.tax_code AS taxCode,
+           s.tax_amount AS taxAmount, s.tax_rate_ppm AS taxRatePpm, s.memo
+    FROM entry_splits s JOIN categories c ON c.id = s.category_id
+    WHERE s.entry_id = ${entryId} ORDER BY s.sort, s.id`);
 }
 
 export function deleteEntry(id: number) {
   const { db } = getBooks();
-  const existing = one<any>(db, 'SELECT * FROM entries WHERE id = ?', id);
+  const existing = one<any>(db, sql`SELECT * FROM entries WHERE id = ${id}`);
   if (!existing) return true;
   assertUnlocked(existing.date);
   if (existing.rec_id || existing.to_rec_id) throw new Error('This transaction is reconciled. Undo the reconciliation to delete it.');
-  run(db, 'DELETE FROM entries WHERE id = ?', id);
+  run(db, sql`DELETE FROM entries WHERE id = ${id}`);
   return true;
 }
 
@@ -405,21 +390,21 @@ export function deleteEntry(id: number) {
 export function summarise({ from, to, basis }: { from: string; to: string; basis?: 'cash' | 'accrual' }) {
   const { db } = getBooks();
   if (!DATE.test(from) || !DATE.test(to)) throw new Error('Pick a date range.');
-  const view = basis === 'accrual' ? 'ledger_accrual' : 'ledger_cash';
-  const byCategory = all(db,
-    `SELECT COALESCE(c.id, 0) AS id, COALESCE(c.name, 'Uncategorised') AS name, l.kind,
-            SUM(l.gross - l.tax) AS total, SUM(l.tax) AS tax, COUNT(*) AS count
-     FROM ${view} l LEFT JOIN categories c ON c.id = l.category_id
-     WHERE l.date BETWEEN ? AND ? AND COALESCE(c.class, 'pnl') = 'pnl'
-     GROUP BY l.kind, c.id ORDER BY total DESC`, from, to);
+  const view = raw(basis === 'accrual' ? 'ledger_accrual' : 'ledger_cash');
+  const byCategory = all(db, sql`
+    SELECT COALESCE(c.id, 0) AS id, COALESCE(c.name, 'Uncategorised') AS name, l.kind,
+           SUM(l.gross - l.tax) AS total, SUM(l.tax) AS tax, COUNT(*) AS count
+    FROM ${view} l LEFT JOIN categories c ON c.id = l.category_id
+    WHERE l.date BETWEEN ${from} AND ${to} AND COALESCE(c.class, 'pnl') = 'pnl'
+    GROUP BY l.kind, c.id ORDER BY total DESC`);
   const income = byCategory.filter((r: any) => r.kind === 'income').reduce((s: number, r: any) => s + r.total, 0);
   const expense = byCategory.filter((r: any) => r.kind === 'expense').reduce((s: number, r: any) => s + r.total, 0);
   // Money in and out that isn't profit or loss: GST paid, drawings, loans, assets.
-  const other = all(db,
-    `SELECT c.id, c.name, c.class, l.kind, SUM(l.gross) AS total, COUNT(*) AS count
-     FROM ${view} l JOIN categories c ON c.id = l.category_id
-     WHERE l.date BETWEEN ? AND ? AND c.class <> 'pnl'
-     GROUP BY c.id ORDER BY c.class, l.kind, total DESC`, from, to);
+  const other = all(db, sql`
+    SELECT c.id, c.name, c.class, l.kind, SUM(l.gross) AS total, COUNT(*) AS count
+    FROM ${view} l JOIN categories c ON c.id = l.category_id
+    WHERE l.date BETWEEN ${from} AND ${to} AND c.class <> 'pnl'
+    GROUP BY c.id ORDER BY c.class, l.kind, total DESC`);
   return { income, expense, byCategory, other };
 }
 
@@ -483,8 +468,8 @@ function tidyTin(tin: string | null) {
 }
 
 export function listContacts() {
-  return all(getBooks().db,
-    `SELECT ct.id, ct.kind, ct.name, ct.email, ct.phone, ct.address, ct.notes, ct.is_archived AS archived,
+  return all(getBooks().db, sql`
+    SELECT ct.id, ct.kind, ct.name, ct.email, ct.phone, ct.address, ct.notes, ct.is_archived AS archived,
        ct.trading_name_id AS tradingNameId, ct.state, ct.tax_rate_id AS taxRateId, ct.tax_exempt AS taxExempt,
        ct.is_1099 AS is1099, ct.legal_name AS legalName, ct.tin, ct.wht_rate_ppm AS whtRatePpm, ct.country,
        COUNT(e.id) AS uses,
@@ -493,8 +478,7 @@ export function listContacts() {
        MAX(e.date) AS lastDate
      FROM contacts ct LEFT JOIN entries e ON e.contact_id = ct.id
      GROUP BY ct.id
-     ORDER BY ct.is_archived, ct.name COLLATE NOCASE`,
-  ).map((r: any) => ({ ...r, archived: !!r.archived, is1099: !!r.is1099 }));
+     ORDER BY ct.is_archived, ct.name COLLATE NOCASE`).map((r: any) => ({ ...r, archived: !!r.archived, is1099: !!r.is1099 }));
 }
 
 const clean = (v: unknown) => (typeof v === 'string' && v.trim() ? v.trim() : null);
@@ -505,7 +489,7 @@ export function saveContact(input: ContactInput) {
   if (!name) throw new Error('Give the contact a name.');
   if (input.kind !== 'customer' && input.kind !== 'vendor') throw new Error('Choose customer or vendor.');
   const tradingNameId = input.kind === 'customer' && typeof input.tradingNameId === 'number'
-    && one(db, 'SELECT id FROM trading_names WHERE id = ?', input.tradingNameId) ? input.tradingNameId : null;
+    && one(db, sql`SELECT id FROM trading_names WHERE id = ${input.tradingNameId}`) ? input.tradingNameId : null;
   const country = getSettings().country;
   const us = country === 'US';
   const au = country === 'AU';
@@ -517,7 +501,7 @@ export function saveContact(input: ContactInput) {
   const abroad = clean(input.country)?.toUpperCase() ?? null;
   if (abroad && !/^[A-Z]{2}$/.test(abroad)) throw new Error('Pick a country.');
   const taxRateId = us && customer && typeof input.taxRateId === 'number'
-    && one(db, 'SELECT id FROM tax_rates WHERE id = ?', input.taxRateId) ? input.taxRateId : null;
+    && one(db, sql`SELECT id FROM tax_rates WHERE id = ${input.taxRateId}`) ? input.taxRateId : null;
   const reports = (us || au) && !customer;
   const tin = reports || india ? clean(input.tin)?.replace(/\s/g, '').toUpperCase() ?? null : null;
   const problem = india ? gstinError(tin) : us ? tinError(tin) : abnError(tin);
@@ -527,22 +511,21 @@ export function saveContact(input: ContactInput) {
     wht = Math.round(Number(input.whtRatePpm));
     if (!Number.isFinite(wht) || wht < 0 || wht > 1_000_000) throw new Error('Enter the withholding rate as a percent.');
   }
-  const fields = [
-    input.kind, name, clean(input.email), clean(input.phone), clean(input.address), clean(input.notes), tradingNameId,
-    state, taxRateId, us && customer ? clean(input.taxExempt) : null,
-    reports && input.is1099 ? 1 : 0, reports ? clean(input.legalName) : null, india ? tin : us ? tidyTin(tin) : tidyAbn(tin), wht || null, (india || canada || country === 'GB') && abroad === country ? null : abroad,
-  ];
-  const cols = 'kind, name, email, phone, address, notes, trading_name_id, state, tax_rate_id, tax_exempt, is_1099, legal_name, tin, wht_rate_ppm, country';
+  const row = {
+    kind: input.kind, name, email: clean(input.email), phone: clean(input.phone), address: clean(input.address), notes: clean(input.notes),
+    trading_name_id: tradingNameId, state, tax_rate_id: taxRateId, tax_exempt: us && customer ? clean(input.taxExempt) : null,
+    is_1099: reports && input.is1099 ? 1 : 0, legal_name: reports ? clean(input.legalName) : null,
+    tin: india ? tin : us ? tidyTin(tin) : tidyAbn(tin), wht_rate_ppm: wht || null,
+    country: (india || canada || country === 'GB') && abroad === country ? null : abroad,
+  };
   if (input.id) {
-    run(db, `UPDATE contacts SET ${cols.split(', ').map((c) => `${c} = ?`).join(', ')} WHERE id = ?`, ...fields, input.id);
+    run(db, sql`UPDATE contacts SET ${set(row)} WHERE id = ${input.id}`);
     return input.id;
   }
-  return one<{ id: number }>(db,
-    `INSERT INTO contacts (${cols}) VALUES (${fields.map(() => '?').join(', ')}) RETURNING id`,
-    ...fields)!.id;
+  return one<{ id: number }>(db, sql`INSERT INTO contacts ${insertValues(row)} RETURNING id`)!.id;
 }
 
 export function archiveContact(id: number, archived: boolean) {
-  run(getBooks().db, 'UPDATE contacts SET is_archived = ? WHERE id = ?', archived ? 1 : 0, id);
+  run(getBooks().db, sql`UPDATE contacts SET is_archived = ${archived ? 1 : 0} WHERE id = ${id}`);
   return true;
 }

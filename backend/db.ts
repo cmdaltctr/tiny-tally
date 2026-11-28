@@ -4,6 +4,7 @@ import { Database } from 'tjs:sqlite';
 import { installChangeLog } from './changelog';
 import { migrations } from './schema';
 import { seedBooks, type BooksSetup } from './seed';
+import { Sql } from './sql';
 
 export const FILE_EXT = 'tally';
 
@@ -81,16 +82,24 @@ export function shareBooks(win: string, from: string) {
   open.set(win, c);
 }
 
-export function one<T = any>(db: Database, sql: string, ...args: any[]): T | null {
-  return (db.prepare(sql).all(...args)[0] as T) ?? null;
+// Each takes a query from the sql`` tag (sql.ts), or text and its values.
+type Query = [query: Sql] | [text: string, ...args: any[]];
+const statement = (db: Database, [q, ...args]: Query) =>
+  q instanceof Sql ? { st: db.prepare(q.text), args: q.values } : { st: db.prepare(q), args };
+
+export function one<T = any>(db: Database, ...query: Query): T | null {
+  const { st, args } = statement(db, query);
+  return (st.all(...args)[0] as T) ?? null;
 }
 
-export function all<T = any>(db: Database, sql: string, ...args: any[]): T[] {
-  return db.prepare(sql).all(...args) as T[];
+export function all<T = any>(db: Database, ...query: Query): T[] {
+  const { st, args } = statement(db, query);
+  return st.all(...args) as T[];
 }
 
-export function run(db: Database, sql: string, ...args: any[]) {
-  db.prepare(sql).run(...args);
+export function run(db: Database, ...query: Query) {
+  const { st, args } = statement(db, query);
+  st.run(...args);
 }
 
 async function exists(path: string) {
