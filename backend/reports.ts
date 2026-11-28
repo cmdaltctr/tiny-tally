@@ -712,8 +712,8 @@ function gstByRate(from: string, to: string, booksRate: number) {
        SELECT COALESCE(c.kind, e.kind) AS kind, COALESCE(e.tax_rate_ppm, ?1) AS rate,
               CASE WHEN c.kind <> e.kind THEN -1 ELSE 1 END * (e.amount - e.tax_amount) AS net,
               CASE WHEN c.kind <> e.kind THEN -1 ELSE 1 END * e.tax_amount AS tax
-       FROM entries e LEFT JOIN categories c ON c.id = e.category_id
-       WHERE e.kind <> 'transfer' AND e.invoice_id IS NULL AND e.tax_code = 'GST' AND e.date BETWEEN ?2 AND ?3
+       FROM entry_lines e LEFT JOIN categories c ON c.id = e.category_id
+       WHERE e.tax_code = 'GST' AND e.date BETWEEN ?2 AND ?3
        UNION ALL
        SELECT d.kind, COALESCE(l.tax_rate_ppm, i.tax_rate_ppm, ?1), d.sign * d.net, d.sign * d.tax
        FROM doc_lines d JOIN invoice_lines l ON l.id = d.line_id JOIN invoices i ON i.id = d.invoice_id

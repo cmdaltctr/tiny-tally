@@ -296,8 +296,8 @@ export function assetRegister(year: number) {
   // Bought this year in an asset category, or over the limit in Equipment, and not in the register.
   const linked = new Set(assets.map((a) => a.entryId).filter(Boolean));
   const purchases = all<any>(getBooks().db,
-    `SELECT e.id AS entryId, e.date, e.amount, COALESCE(e.tax_amount, 0) AS tax, e.memo, c.id AS categoryId, c.name AS category, c.class AS categoryClass, ct.name AS contact
-     FROM entries e JOIN categories c ON c.id = e.category_id LEFT JOIN contacts ct ON ct.id = e.contact_id
+    `SELECT e.entry_id AS entryId, e.date, e.amount, COALESCE(e.tax_amount, 0) AS tax, e.memo, c.id AS categoryId, c.name AS category, c.class AS categoryClass, ct.name AS contact
+     FROM entry_lines e JOIN categories c ON c.id = e.category_id LEFT JOIN contacts ct ON ct.id = e.contact_id
      WHERE e.kind = 'expense' AND e.date BETWEEN ? AND ?
        AND (c.class = 'asset' OR c.name IN ('Equipment', 'Small Equipment', 'Equipment & Assets'))
      ORDER BY e.date`, from, to)

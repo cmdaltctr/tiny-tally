@@ -36,6 +36,23 @@ export interface EntryInput {
   taxRateId?: number | null;
   /** India: the GST rate. */
   taxRatePpm?: number | null;
+  /**
+   * Spread over several categories: two lines or more, adding up to amount.
+   * When given, categoryId, taxCode, taxAmount and taxRatePpm are ignored
+   * (taxRateId still applies to every line). Not with refund.
+   */
+  splits?: SplitInput[] | null;
+}
+
+/** One category's share of a split transaction. */
+export interface SplitInput {
+  categoryId: number;
+  /** cents, > 0, tax included */
+  amount: number;
+  taxCode?: TaxCode | null;
+  taxAmount?: number | null;
+  taxRatePpm?: number | null;
+  memo?: string | null;
 }
 
 export interface EntryQuery {
@@ -63,12 +80,16 @@ const SELECT_COLUMNS = `
   e.id, e.date, e.kind, e.amount, e.memo,
   e.account_id AS accountId, a.name AS accountName,
   e.to_account_id AS toAccountId, ta.name AS toAccountName,
-  e.category_id AS categoryId, c.name AS categoryName,
+  e.category_id AS categoryId,
+  -- A split transaction's categories, in order: Telephone, Internet.
+  COALESCE(c.name, (SELECT group_concat(name, ', ') FROM (SELECT sc.name FROM entry_splits s JOIN categories sc ON sc.id = s.category_id
+     WHERE s.entry_id = e.id ORDER BY s.sort, s.id))) AS categoryName,
   e.contact_id AS contactId, ct.name AS contactName,
   e.tax_code AS taxCode, e.tax_amount AS taxAmount, e.tax_rate_id AS taxRateId, e.tax_rate_ppm AS taxRatePpm,
   e.invoice_id AS invoiceId, inv.number AS invoiceNumber, inv.doc_type AS invoiceType,
   c.class AS categoryClass, (c.kind IS NOT NULL AND c.kind <> e.kind) AS refund, e.rec_id AS recId, e.to_rec_id AS toRecId, e.schedule_id AS scheduleId,
-  (SELECT COUNT(*) FROM attachments x WHERE x.entry_id = e.id) AS attachments, e.updated_at AS updatedAt`;
+  (SELECT COUNT(*) FROM attachments x WHERE x.entry_id = e.id) AS attachments, e.updated_at AS updatedAt,
+  (SELECT COUNT(*) FROM entry_splits s WHERE s.entry_id = e.id) AS splitCount`;
 
 const JOINS = `
   JOIN accounts a ON a.id = e.account_id
@@ -78,12 +99,12 @@ const JOINS = `
   LEFT JOIN invoices inv ON inv.id = e.invoice_id`;
 
 const TABLE_COLS = {
-  kind: 'e.kind', category: 'e.category_id', contact: 'e.contact_id', date: 'e.date',
+  id: 'e.id', kind: 'e.kind', category: 'e.category_id', contact: 'e.contact_id', date: 'e.date',
   memo: 'e.memo', contactName: 'ct.name', categoryName: 'c.name', amount: 'e.amount',
 };
 // The same filters, applied to the register CTE's output columns.
 const REGISTER_COLS: typeof TABLE_COLS = {
-  kind: 'kind', category: 'categoryId', contact: 'contactId', date: 'date',
+  id: 'bal.id', kind: 'kind', category: 'categoryId', contact: 'contactId', date: 'date',
   memo: 'memo', contactName: 'contactName', categoryName: 'categoryName', amount: 'amount',
 };
 
@@ -95,8 +116,9 @@ function filters(q: EntryQuery, col = TABLE_COLS) {
     args.push(q.kind);
   }
   if (q.categoryId) {
-    where.push(`${col.category} = ?`);
-    args.push(q.categoryId);
+    // A split transaction is in each of its lines' categories.
+    where.push(`(${col.category} = ? OR EXISTS (SELECT 1 FROM entry_splits s WHERE s.entry_id = ${col.id} AND s.category_id = ?))`);
+    args.push(q.categoryId, q.categoryId);
   }
   if (q.contactId) {
     where.push(`${col.contact} = ?`);
@@ -117,8 +139,10 @@ function filters(q: EntryQuery, col = TABLE_COLS) {
   const text = q.q?.trim();
   if (text) {
     const like = '%' + text.replace(/[\\%_]/g, (m) => '\\' + m) + '%';
-    where.push(`(${col.memo} LIKE ? ESCAPE '\\' OR ${col.contactName} LIKE ? ESCAPE '\\' OR ${col.categoryName} LIKE ? ESCAPE '\\')`);
-    args.push(like, like, like);
+    where.push(`(${col.memo} LIKE ? ESCAPE '\\' OR ${col.contactName} LIKE ? ESCAPE '\\' OR ${col.categoryName} LIKE ? ESCAPE '\\'
+      OR EXISTS (SELECT 1 FROM entry_splits s JOIN categories sc ON sc.id = s.category_id
+                 WHERE s.entry_id = ${col.id} AND (s.memo LIKE ? ESCAPE '\\' OR sc.name LIKE ? ESCAPE '\\')))`);
+    args.push(like, like, like, like, like);
   }
   return { where, args };
 }
@@ -221,6 +245,8 @@ export function saveEntry(input: EntryInput) {
   let taxAmount = 0;
   let taxRateId: number | null = null;
   let taxRatePpm: number | null = null;
+  let lines: CategoryShare[] | null = null;
+  let lineMemo: string | null = null;
   if (kind === 'transfer') {
     const to = requireRow('accounts', input.toAccountId, 'the account the money goes to');
     if (to.id === account.id) throw new Error('Pick two different accounts for a transfer.');
@@ -229,55 +255,137 @@ export function saveEntry(input: EntryInput) {
     }
     toAccountId = to.id;
   } else {
-    const cat = requireRow('categories', input.categoryId, 'a category');
-    // The category's side, which sets its tax: a refund is on the other side to the money.
-    const side: 'income' | 'expense' = cat.kind;
-    if (!input.refund && side !== kind) throw new Error(`“${cat.name}” is an ${side} category.`);
-    if (input.refund && side === kind) {
-      throw new Error(kind === 'income' ? 'Money back from a supplier goes on an expense category.' : 'Money back to a customer goes on an income category.');
-    }
-    if (cat.is_archived && existing?.category_id !== cat.id) {
-      throw new Error(`“${cat.name}” is archived. Restore it or pick another category.`);
-    }
-    categoryId = cat.id;
-    // Tax payments, owner's money and loans are never on the BAS.
-    if (settings.taxEnabled && OFF_BAS.includes(cat.class)) taxCode = 'NTR';
-    else if (settings.taxEnabled) {
-      const code = taxCodeOr(countryProfile(settings.country).tax, side, isTaxCode(input.taxCode) ? input.taxCode : cat.tax_code) ?? 'NTR';
-      taxCode = code;
-      const override = input.taxAmount;
-      // India, Canada and the UK: each transaction has its own rate.
-      const taxRules = countryProfile(settings.country).tax;
-      if (taxRules?.lineRates && TAX_CODE_MAP[code].taxable) taxRatePpm = lineRateOr(taxRules, input.taxRatePpm ?? existing?.tax_rate_ppm, defaultLineRate(settings, null, input.date)!);
-      if (!TAX_CODE_MAP[code].taxable) taxAmount = 0;
-      else if (typeof override === 'number' && Number.isFinite(override)) {
-        taxAmount = Math.round(override);
-        if (taxAmount < 0 || taxAmount > amount) throw new Error("Tax can't be more than the amount.");
-      } else {
-        // US sales can be at one of several rates; everything else is at the books' rate.
-        const rate = settings.country === 'US' && side === 'income' ? resolveTaxRate(input.taxRateId ?? null) : { id: null, ppm: settings.taxRatePpm };
-        taxAmount = taxFromInclusive(amount, code, taxRatePpm ?? rate.ppm);
+    const kept = existing ? keptCategories(existing) : new Set<number>();
+    const share = (line: Omit<SplitInput, 'memo'>, refund: boolean): CategoryShare => categoryShare({
+      kind, line, refund, kept, date: input.date, taxRateId: input.taxRateId ?? null, previousRatePpm: existing?.tax_rate_ppm ?? null,
+    });
+    // One line is just a transaction on that category.
+    const given = Array.isArray(input.splits) && input.splits.length ? input.splits : null;
+    if (given && given.length > 1) {
+      if (input.refund) throw new Error("A split transaction can't be a refund. Enter the refund on its own.");
+      lines = given.map((l) => ({ ...share(l, false), memo: typeof l.memo === 'string' && l.memo.trim() ? l.memo.trim() : null }));
+      const total = lines.reduce((t, l) => t + l.amount, 0);
+      if (total !== amount) throw new Error("The split lines don't add up to the amount. Change a line, or the amount, so they match.");
+      taxAmount = lines.reduce((t, l) => t + l.taxAmount, 0);
+      if (settings.country === 'US' && kind === 'income' && lines.some((l) => l.taxCode && TAX_CODE_MAP[l.taxCode].taxable)) {
+        taxRateId = resolveTaxRate(input.taxRateId ?? null).id;
       }
-      if (settings.country === 'US' && side === 'income' && TAX_CODE_MAP[code].taxable) taxRateId = resolveTaxRate(input.taxRateId ?? null).id;
+    } else {
+      const line = given?.[0];
+      const single = share(line ?? { categoryId: input.categoryId as number, amount, taxCode: input.taxCode, taxAmount: input.taxAmount, taxRatePpm: input.taxRatePpm }, !line && !!input.refund);
+      if (line && single.amount !== amount) throw new Error("The split lines don't add up to the amount. Change a line, or the amount, so they match.");
+      ({ categoryId, taxCode, taxAmount, taxRateId, taxRatePpm } = single);
+      lineMemo = typeof line?.memo === 'string' && line.memo.trim() ? line.memo.trim() : null;
     }
   }
 
   let contactId: number | null = null;
   if (input.contactId) contactId = requireRow('contacts', input.contactId, 'a contact').id;
 
-  const memo = typeof input.memo === 'string' && input.memo.trim() ? input.memo.trim() : null;
+  const memo = typeof input.memo === 'string' && input.memo.trim() ? input.memo.trim() : lineMemo;
 
-  if (existing) {
-    run(db,
-      `UPDATE entries SET date = ?, kind = ?, amount = ?, account_id = ?, to_account_id = ?, category_id = ?,
-         contact_id = ?, memo = ?, tax_code = ?, tax_amount = ?, tax_rate_id = ?, tax_rate_ppm = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?`,
-      input.date, kind, amount, account.id, toAccountId, categoryId, contactId, memo, taxCode, taxAmount, taxRateId, taxRatePpm, existing.id);
-    return existing.id as number;
+  // The id is kept out here: tjs:sqlite's transaction() needn't pass back what its function returns.
+  let id = 0;
+  db.transaction(() => {
+    if (existing) {
+      run(db,
+        `UPDATE entries SET date = ?, kind = ?, amount = ?, account_id = ?, to_account_id = ?, category_id = ?,
+           contact_id = ?, memo = ?, tax_code = ?, tax_amount = ?, tax_rate_id = ?, tax_rate_ppm = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?`,
+        input.date, kind, amount, account.id, toAccountId, categoryId, contactId, memo, taxCode, taxAmount, taxRateId, taxRatePpm, existing.id);
+      id = existing.id;
+    } else {
+      id = one<{ id: number }>(db,
+        `INSERT INTO entries (date, kind, amount, account_id, to_account_id, category_id, contact_id, memo, tax_code, tax_amount, tax_rate_id, tax_rate_ppm)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
+        input.date, kind, amount, account.id, toAccountId, categoryId, contactId, memo, taxCode, taxAmount, taxRateId, taxRatePpm)!.id;
+    }
+    writeSplits(id, lines ?? []);
+  })();
+  return id;
+}
+
+/** What one category's share works out to: checked, with its tax. */
+interface CategoryShare {
+  categoryId: number;
+  amount: number;
+  taxCode: TaxCode | null;
+  taxAmount: number;
+  taxRateId: number | null;
+  taxRatePpm: number | null;
+  memo?: string | null;
+}
+
+/** Categories the entry already uses, which stay usable once archived. */
+function keptCategories(existing: any) {
+  const ids = all<{ id: number }>(getBooks().db, 'SELECT category_id AS id FROM entry_splits WHERE entry_id = ?', existing.id).map((r) => r.id);
+  if (existing.category_id) ids.push(existing.category_id);
+  return new Set(ids);
+}
+
+function categoryShare(p: {
+  kind: 'income' | 'expense';
+  line: Omit<SplitInput, 'memo'>;
+  refund: boolean;
+  kept: Set<number>;
+  date: string;
+  taxRateId: number | null;
+  previousRatePpm: number | null;
+}): CategoryShare {
+  const { kind, line, refund } = p;
+  const settings = getSettings();
+  const amount = Math.round(Number(line.amount));
+  if (!Number.isFinite(amount) || amount <= 0) throw new Error('Give each split line an amount greater than zero.');
+  const cat = requireRow('categories', line.categoryId, 'a category');
+  // The category's side, which sets its tax: a refund is on the other side to the money.
+  const side: 'income' | 'expense' = cat.kind;
+  if (!refund && side !== kind) throw new Error(`“${cat.name}” is an ${side} category.`);
+  if (refund && side === kind) {
+    throw new Error(kind === 'income' ? 'Money back from a supplier goes on an expense category.' : 'Money back to a customer goes on an income category.');
   }
-  return one<{ id: number }>(db,
-    `INSERT INTO entries (date, kind, amount, account_id, to_account_id, category_id, contact_id, memo, tax_code, tax_amount, tax_rate_id, tax_rate_ppm)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
-    input.date, kind, amount, account.id, toAccountId, categoryId, contactId, memo, taxCode, taxAmount, taxRateId, taxRatePpm)!.id;
+  if (cat.is_archived && !p.kept.has(cat.id)) throw new Error(`“${cat.name}” is archived. Restore it or pick another category.`);
+  const out: CategoryShare = { categoryId: cat.id, amount, taxCode: null, taxAmount: 0, taxRateId: null, taxRatePpm: null };
+  if (!settings.taxEnabled) return out;
+  // Tax payments, owner's money and loans are never on the BAS.
+  if (OFF_BAS.includes(cat.class)) return { ...out, taxCode: 'NTR' };
+  const taxRules = countryProfile(settings.country).tax;
+  const code = taxCodeOr(taxRules, side, isTaxCode(line.taxCode) ? line.taxCode : cat.tax_code) ?? 'NTR';
+  out.taxCode = code;
+  // India, Canada and the UK: each transaction has its own rate.
+  if (taxRules?.lineRates && TAX_CODE_MAP[code].taxable) out.taxRatePpm = lineRateOr(taxRules, line.taxRatePpm ?? p.previousRatePpm, defaultLineRate(settings, null, p.date)!);
+  const override = line.taxAmount;
+  if (!TAX_CODE_MAP[code].taxable) out.taxAmount = 0;
+  else if (typeof override === 'number' && Number.isFinite(override)) {
+    out.taxAmount = Math.round(override);
+    if (out.taxAmount < 0 || out.taxAmount > amount) throw new Error("Tax can't be more than the amount.");
+  } else {
+    // US sales can be at one of several rates; everything else is at the books' rate.
+    const rate = settings.country === 'US' && side === 'income' ? resolveTaxRate(p.taxRateId) : { id: null, ppm: settings.taxRatePpm };
+    out.taxAmount = taxFromInclusive(amount, code, out.taxRatePpm ?? rate.ppm);
+  }
+  if (settings.country === 'US' && side === 'income' && TAX_CODE_MAP[code].taxable) out.taxRateId = resolveTaxRate(p.taxRateId).id;
+  return out;
+}
+
+/** Replaces an entry's split lines (none: it isn't split). */
+function writeSplits(entryId: number, lines: CategoryShare[]) {
+  const { db } = getBooks();
+  const old = all<any>(db, 'SELECT * FROM entry_splits WHERE entry_id = ? ORDER BY sort, id', entryId);
+  // Rewrite in place where a line is still there, so the change log shows what changed rather than all new lines.
+  lines.forEach((l, i) => {
+    const vals = [i, l.categoryId, l.amount, l.taxCode, l.taxAmount, l.taxRatePpm, l.memo ?? null];
+    if (old[i]) run(db, 'UPDATE entry_splits SET sort = ?, category_id = ?, amount = ?, tax_code = ?, tax_amount = ?, tax_rate_ppm = ?, memo = ? WHERE id = ?', ...vals, old[i].id);
+    else run(db, 'INSERT INTO entry_splits (entry_id, sort, category_id, amount, tax_code, tax_amount, tax_rate_ppm, memo) VALUES (?, ?, ?, ?, ?, ?, ?, ?)', entryId, ...vals);
+  });
+  for (const o of old.slice(lines.length)) run(db, 'DELETE FROM entry_splits WHERE id = ?', o.id);
+}
+
+/** A split transaction's lines, in order. */
+export function listSplits(entryId: number) {
+  return all(getBooks().db,
+    `SELECT s.id, s.category_id AS categoryId, c.name AS categoryName, s.amount, s.tax_code AS taxCode,
+            s.tax_amount AS taxAmount, s.tax_rate_ppm AS taxRatePpm, s.memo
+     FROM entry_splits s JOIN categories c ON c.id = s.category_id
+     WHERE s.entry_id = ? ORDER BY s.sort, s.id`, entryId);
 }
 
 export function deleteEntry(id: number) {

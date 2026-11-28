@@ -20,6 +20,7 @@ import {
 import {
   archiveContact,
   deleteEntry,
+  listSplits,
   listContacts,
   listEntries,
   saveContact,
@@ -661,6 +662,7 @@ export const api: Record<string, TinyApiHandler> = {
               c.report_line AS reportLine, c.parent_id AS parentId, c.line_guessed AS lineGuessed,
               CASE WHEN p.id IS NULL THEN c.name ELSE p.name || ' › ' || c.name END AS path,
               (SELECT COUNT(*) FROM entries e WHERE e.category_id = c.id)
+                + (SELECT COUNT(*) FROM entry_splits s WHERE s.category_id = c.id)
                 + (SELECT COUNT(*) FROM invoice_lines l WHERE l.category_id = c.id)
                 + (SELECT COUNT(*) FROM journal_lines j WHERE j.category_id = c.id) AS uses
        FROM categories c LEFT JOIN categories p ON p.id = c.parent_id
@@ -710,6 +712,7 @@ export const api: Record<string, TinyApiHandler> = {
       const was = one<{ kind: string }>(db, 'SELECT kind FROM categories WHERE id = ?', id);
       if (was && was.kind !== kind && (
         one(db, 'SELECT 1 FROM entries WHERE category_id = ? LIMIT 1', id)
+        || one(db, 'SELECT 1 FROM entry_splits WHERE category_id = ? LIMIT 1', id)
         || one(db, 'SELECT 1 FROM invoice_lines WHERE category_id = ? LIMIT 1', id)
         || one(db, 'SELECT 1 FROM journal_lines WHERE category_id = ? LIMIT 1', id))) {
         throw new Error(`This category has transactions, so it stays ${was.kind === 'income' ? 'an income' : 'an expense'} category. Make a new one instead.`);
@@ -737,6 +740,7 @@ Object.assign(api, {
   'entries.list': async (q: EntryQuery) => listEntries(q ?? {}),
   'entries.save': async (input: EntryInput) => saveEntry(input),
   'entries.delete': async ({ id }: { id: number }) => deleteEntry(id),
+  'entrySplits.list': async ({ entryId }: { entryId: number }) => listSplits(entryId),
   'entries.summary': async (range: { from: string; to: string; basis?: 'cash' | 'accrual' }) => summarise(range),
 
   'invoices.list': async (q: Parameters<typeof listInvoices>[0]) => listInvoices(q ?? {}),

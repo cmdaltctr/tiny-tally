@@ -430,6 +430,7 @@ function clearForImport(plan: ImportPlan) {
     const used = `
       SELECT id FROM categories WHERE id IN (${ids(mapped(plan.categories))})
       UNION SELECT category_id FROM entries WHERE category_id IS NOT NULL
+      UNION SELECT category_id FROM entry_splits
       UNION SELECT category_id FROM invoice_lines WHERE category_id IS NOT NULL
       UNION SELECT category_id FROM journal_lines WHERE category_id IS NOT NULL`;
     const keep = `SELECT id FROM (${used}) UNION SELECT parent_id FROM categories WHERE id IN (${used}) AND parent_id IS NOT NULL`;

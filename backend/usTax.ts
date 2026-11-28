@@ -94,7 +94,7 @@ export function nec1099Report(p: { year: number }) {
             SUM(CASE WHEN a.kind = 'credit_card' THEN 0 ELSE l.gross END) AS paid,
             SUM(CASE WHEN a.kind = 'credit_card' THEN l.gross ELSE 0 END) AS byCard,
             SUM(CASE WHEN a.kind <> 'credit_card' AND c.report_line IN (${SERVICE_LINES.map((k) => `'${k}'`).join(',')}) THEN l.gross ELSE 0 END) AS forServices,
-            COUNT(*) AS payments
+            COUNT(DISTINCT e.id) AS payments
      FROM ledger_cash l
      JOIN entries e ON e.id = l.entry_id
      JOIN accounts a ON a.id = e.account_id
@@ -172,10 +172,10 @@ export function estimatedTax(p: { year: number; today: string; project?: boolean
   const windowFrom = usTaxYear(year - 1).rules.estimatedDue[3];
   const payments = all<{ id: number; date: string; amount: number; memo: string | null }>(getBooks().db,
     // A payment refunded comes off what's been paid.
-    `SELECT e.id, e.date, CASE e.kind WHEN 'expense' THEN e.amount ELSE -e.amount END AS amount, e.memo
-     FROM entries e JOIN categories c ON c.id = e.category_id
-     WHERE c.report_line = 'estimated-tax' AND e.kind <> 'transfer' AND e.date > ? AND e.date <= ?
-     ORDER BY e.date, e.id`, windowFrom, rules.estimatedDue[3]);
+    `SELECT e.entry_id AS id, e.date, CASE e.kind WHEN 'expense' THEN e.amount ELSE -e.amount END AS amount, e.memo
+     FROM entry_lines e JOIN categories c ON c.id = e.category_id
+     WHERE c.report_line = 'estimated-tax' AND e.date > ? AND e.date <= ?
+     ORDER BY e.date, e.entry_id`, windowFrom, rules.estimatedDue[3]);
   const totalPaid = payments.reduce((s, x) => s + x.amount, 0);
   const hasCategory = !!one(getBooks().db, "SELECT id FROM categories WHERE report_line = 'estimated-tax' AND is_archived = 0");
 

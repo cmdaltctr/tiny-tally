@@ -28,6 +28,16 @@ If one of your [rules](./importing#rules) matches, the category is filled in for
 
 A transfer moves money between two of your accounts, such as paying off a credit card or putting money aside for tax. It isn't income or an expense.
 
+### Splitting across categories
+
+One payment can be for more than one thing. A phone bill might be mobiles and internet; a hardware store run might be stock and tools. Click **Split across categories** under the category to give each part its own line.
+
+Whatever was on the form becomes the first line, and the last line takes what's left of the amount. Usually you pick the categories and type one amount. **Add line** adds another. Each line has its own tax code and GST, worked out for you, and an optional description. Under the lines it says whether they add up to the amount, and the transaction can't be saved until they do.
+
+Remove lines until one is left and it goes back to an ordinary transaction on that category.
+
+At the bank it's still one payment, so reconciling doesn't change. The reports, the BAS and the tax return put each line in its own category. In the list a split shows as *Split · Telephone, Internet*, and searching for any of its categories or line descriptions finds it. A split can repeat like any other transaction. It can't be a refund, and all its lines are on the same side: expense categories for an expense, income categories for income.
+
 ### Refunds
 
 Money back from a supplier isn't income: it takes away from what you spent. Choose **Income**, turn on **Refund from a supplier**, and pick the expense category it came off. It comes off that category's total, and off the GST you claimed. Paying a customer back works the same way: **Expense**, **Refund to a customer**, and the income category it came off. In the list a refund shows as *Refund · Category*.

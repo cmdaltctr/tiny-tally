@@ -778,4 +778,76 @@ export const migrations: string[] = [
   ALTER TABLE trading_names ADD COLUMN postnominals TEXT;
   ALTER TABLE trading_names ADD COLUMN website TEXT;
   `,
+  // v28: split transactions. A payment can be spread over several categories
+  // (a phone bill: mobiles on Telephone, NBN on Internet). The entry stays one
+  // row on the bank side; its category side moves to entry_splits, and the
+  // entry's own category_id is NULL. Lines are the same kind as the money (no
+  // refunds within a split) and add up to the entry's amount, which the save
+  // checks. tax_amount on the entry is the lines' total.
+  //
+  // entry_lines is every entry's category side: the entry itself when it isn't
+  // split, its lines when it is. Anything that wants "what was this money for"
+  // reads it instead of entries.category_id.
+  `
+  CREATE TABLE entry_splits (
+    id INTEGER PRIMARY KEY,
+    entry_id INTEGER NOT NULL REFERENCES entries(id) ON DELETE CASCADE,
+    sort INTEGER NOT NULL DEFAULT 0,
+    category_id INTEGER NOT NULL REFERENCES categories(id),
+    amount INTEGER NOT NULL CHECK (amount > 0),
+    tax_code TEXT,
+    tax_amount INTEGER NOT NULL DEFAULT 0,
+    tax_rate_ppm INTEGER,
+    memo TEXT
+  );
+  CREATE INDEX entry_splits_entry ON entry_splits (entry_id, sort);
+  CREATE INDEX entry_splits_category ON entry_splits (category_id);
+
+  CREATE VIEW entry_lines AS
+    SELECT e.id AS entry_id, NULL AS split_id, e.date, e.kind, e.account_id, e.contact_id, e.category_id,
+           e.amount, e.tax_amount, e.tax_code, e.tax_rate_ppm, e.memo
+    FROM entries e
+    WHERE e.kind <> 'transfer' AND e.invoice_id IS NULL
+      AND NOT EXISTS (SELECT 1 FROM entry_splits s WHERE s.entry_id = e.id)
+    UNION ALL
+    SELECT e.id, s.id, e.date, e.kind, e.account_id, e.contact_id, s.category_id,
+           s.amount, s.tax_amount, s.tax_code, s.tax_rate_ppm, COALESCE(s.memo, e.memo)
+    FROM entry_splits s JOIN entries e ON e.id = s.entry_id;
+
+  DROP VIEW ledger_cash;
+  DROP VIEW ledger_accrual;
+
+  CREATE VIEW ledger_cash AS
+    SELECT e.entry_id, NULL AS invoice_id, e.date, COALESCE(c.kind, e.kind) AS kind, e.category_id, e.contact_id,
+           CASE WHEN c.kind <> e.kind THEN -e.amount ELSE e.amount END AS gross,
+           CASE WHEN c.kind <> e.kind THEN -e.tax_amount ELSE e.tax_amount END AS tax, e.tax_code, e.memo
+    FROM entry_lines e LEFT JOIN categories c ON c.id = e.category_id
+    UNION ALL
+    SELECT e.id, l.invoice_id, e.date, l.kind, l.category_id, l.contact_id,
+           l.sign * (CAST(ROUND(1.0 * e.amount * l.cum_gross / l.doc_total) AS INTEGER)
+                   - CAST(ROUND(1.0 * e.amount * (l.cum_gross - l.net - l.tax) / l.doc_total) AS INTEGER)),
+           l.sign * (CAST(ROUND(1.0 * e.amount * l.cum_tax / l.doc_total) AS INTEGER)
+                   - CAST(ROUND(1.0 * e.amount * (l.cum_tax - l.tax) / l.doc_total) AS INTEGER)),
+           l.tax_code,
+           CASE l.doc_type WHEN 'bill' THEN 'Bill payment ' WHEN 'credit' THEN 'Refund for ' ELSE 'Payment for ' END || l.number
+    FROM entries e
+    JOIN doc_lines l ON l.invoice_id = e.invoice_id
+    WHERE l.doc_total > 0
+    UNION ALL
+    SELECT NULL, NULL, date, kind, category_id, NULL, gross, 0, 'NTR', memo FROM journal_amounts;
+
+  CREATE VIEW ledger_accrual AS
+    SELECT e.entry_id, NULL AS invoice_id, e.date, COALESCE(c.kind, e.kind) AS kind, e.category_id, e.contact_id,
+           CASE WHEN c.kind <> e.kind THEN -e.amount ELSE e.amount END AS gross,
+           CASE WHEN c.kind <> e.kind THEN -e.tax_amount ELSE e.tax_amount END AS tax, e.tax_code, e.memo
+    FROM entry_lines e LEFT JOIN categories c ON c.id = e.category_id
+    UNION ALL
+    SELECT NULL, l.invoice_id, l.issue_date, l.kind, l.category_id, l.contact_id,
+           l.sign * (l.net + l.tax), l.sign * l.tax, l.tax_code,
+           l.number || CASE WHEN l.description <> '' THEN ': ' || l.description ELSE '' END
+    FROM doc_lines l
+    WHERE l.doc_status = 'sent'
+    UNION ALL
+    SELECT NULL, NULL, date, kind, category_id, NULL, gross, 0, 'NTR', memo FROM journal_amounts;
+  `,
 ];

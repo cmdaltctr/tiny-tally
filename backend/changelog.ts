@@ -10,7 +10,7 @@ import { all, currentHost, getBooks, one, run } from './db';
 
 /** Tables whose rows are logged. meta (settings) is handled separately. */
 const LOGGED = [
-  'accounts', 'categories', 'contacts', 'entries', 'invoices', 'invoice_lines', 'credit_allocations',
+  'accounts', 'categories', 'contacts', 'entries', 'entry_splits', 'invoices', 'invoice_lines', 'credit_allocations',
   'invoice_templates', 'reconciliations', 'schedules', 'rules', 'journals', 'journal_lines', 'tax_returns',
   'trading_names', 'items', 'attachments', 'budgets', 'tax_rates', 'trips',
 ];
@@ -182,10 +182,11 @@ export function batchChanges(p: { batchId: number; archive?: string | null }) {
 /** Everything that happened to one row (a transaction, an invoice and its lines…). */
 export function rowHistory(p: { table: string; id: number }) {
   const { db } = getBooks();
-  const tables = p.table === 'invoices' ? ['invoices', 'invoice_lines'] : p.table === 'journals' ? ['journals', 'journal_lines'] : [p.table];
+  const tables = p.table === 'invoices' ? ['invoices', 'invoice_lines'] : p.table === 'journals' ? ['journals', 'journal_lines']
+    : p.table === 'entries' ? ['entries', 'entry_splits'] : [p.table];
   if (!tables.every((t) => LOGGED.includes(t))) throw new Error('No history is kept for that.');
   // Lines point at their document through a column, not row_id.
-  const parent = p.table === 'invoices' ? 'invoice_id' : 'journal_id';
+  const parent = p.table === 'invoices' ? 'invoice_id' : p.table === 'entries' ? 'entry_id' : 'journal_id';
   const rows = all(db,
     `SELECT l.id, l.at, l.table_name AS tableName, l.row_id AS rowId, l.row_key AS rowKey, l.action, l.before, l.after,
             b.id AS batchId, b.action AS batchAction, b.host

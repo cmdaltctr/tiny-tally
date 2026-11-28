@@ -39,7 +39,7 @@ export function reconcileState(accountId: number) {
   // Everything not yet reconciled (ticked into a finished reconciliation).
   const rows = all<any>(db,
     `SELECT e.id, e.date, e.kind, e.amount, e.memo, ${SIGNED} AS signed, ${SIDE_REC} AS recId,
-            c.name AS categoryName, ct.name AS contactName, inv.number AS invoiceNumber,
+            CASE WHEN EXISTS (SELECT 1 FROM entry_splits s WHERE s.entry_id = e.id) THEN 'Split' ELSE c.name END AS categoryName, ct.name AS contactName, inv.number AS invoiceNumber,
             CASE WHEN e.to_account_id = ?1 THEN fa.name ELSE ta.name END AS otherAccount
      FROM entries e
      LEFT JOIN categories c ON c.id = e.category_id

@@ -100,6 +100,13 @@ export function journal(p: { from?: string; to: string }) {
             ct.name AS contact, i.doc_type AS docType, i.number
      FROM entries e LEFT JOIN contacts ct ON ct.id = e.contact_id LEFT JOIN invoices i ON i.id = e.invoice_id
      WHERE e.date <= ? ORDER BY e.date, e.id`, p.to);
+  // Split transactions: each line goes to its own category.
+  const splits = new Map<number, { category_id: number; amount: number; tax_amount: number; memo: string | null }[]>();
+  for (const l of all<any>(db,
+    `SELECT s.entry_id, s.category_id, s.amount, s.tax_amount, s.memo FROM entry_splits s JOIN entries e ON e.id = s.entry_id
+     WHERE e.date <= ? ORDER BY s.entry_id, s.sort, s.id`, p.to)) {
+    (splits.get(l.entry_id) ?? splits.set(l.entry_id, []).get(l.entry_id)!).push(l);
+  }
   for (const e of entries) {
     const ref = e.number ?? `T${e.id}`;
     const memo = [e.contact, e.memo].filter(Boolean).join(': ') || (e.kind === 'transfer' ? 'Transfer' : '');
@@ -112,14 +119,17 @@ export function journal(p: { from?: string; to: string }) {
       const sign = e.kind === 'income' ? 1 : -1;
       push(e.date, ref, memo || `Payment ${e.number}`, bank, sign * e.amount);
       push(e.date, ref, memo || `Payment ${e.number}`, other, -sign * e.amount);
-    } else if (e.kind === 'income') {
-      push(e.date, ref, memo, bank, e.amount);
-      push(e.date, ref, memo, cat(e.category_id), -(e.amount - e.tax));
-      push(e.date, ref, memo, 'gst', -e.tax);
     } else {
-      push(e.date, ref, memo, cat(e.category_id), e.amount - e.tax);
-      push(e.date, ref, memo, 'gst', e.tax);
-      push(e.date, ref, memo, bank, -e.amount);
+      // Debits positive: income credits its categories, an expense debits them.
+      const sign = e.kind === 'income' ? -1 : 1;
+      const lines = splits.get(e.id) ?? [{ category_id: e.category_id, amount: e.amount, tax_amount: e.tax, memo: null }];
+      if (e.kind === 'income') push(e.date, ref, memo, bank, e.amount);
+      for (const l of lines) {
+        const m = l.memo ? [memo, l.memo].filter(Boolean).join(' · ') : memo;
+        push(e.date, ref, m, cat(l.category_id), sign * (l.amount - l.tax_amount));
+      }
+      push(e.date, ref, memo, 'gst', sign * e.tax);
+      if (e.kind === 'expense') push(e.date, ref, memo, bank, -e.amount);
     }
   }
 

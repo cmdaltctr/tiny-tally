@@ -271,7 +271,7 @@ function exportCsv() {
         {{ country === 'US' ? 'Bought as assets, to depreciate or expense through Form 4562.' : `Over the ${words.limitName} (${money(data.limit)}), so they're depreciated rather than written off at once.` }}
       </p>
       <div class="Purchases">
-        <div v-for="p in data.purchases" :key="p.entryId" class="Purchase">
+        <div v-for="p in data.purchases" :key="`${p.entryId}-${p.categoryId}`" class="Purchase">
           <span>{{ formatDay(p.date) }} · {{ p.memo || p.contact || p.category }} · {{ money(p.cost) }}</span>
           <Button size="small" @click="fromPurchase(p)">Add to register</Button>
         </div>

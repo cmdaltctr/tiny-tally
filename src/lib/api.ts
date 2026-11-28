@@ -162,6 +162,8 @@ export interface Entry {
   scheduleId: number | null;
   /** How many files are attached (receipts). */
   attachments: number;
+  /** Split over this many categories (0 = not split; categoryName lists them). */
+  splitCount: number;
   /** register mode only */
   balance?: number;
 }
@@ -184,6 +186,32 @@ export interface EntryInput {
   taxAmount?: number | null;
   taxRateId?: number | null;
   taxRatePpm?: number | null;
+  /** Spread over several categories (two lines or more, adding up to amount); replaces categoryId and the tax fields. */
+  splits?: SplitInput[] | null;
+}
+
+/** One category's share of a split transaction, as saved. */
+export interface SplitInput {
+  categoryId: number;
+  /** cents, tax included */
+  amount: number;
+  taxCode?: TaxCode | null;
+  /** null = work it out */
+  taxAmount?: number | null;
+  taxRatePpm?: number | null;
+  memo?: string | null;
+}
+
+/** A split line as loaded. */
+export interface SplitLine {
+  id: number;
+  categoryId: number;
+  categoryName: string;
+  amount: number;
+  taxCode: TaxCode | null;
+  taxAmount: number;
+  taxRatePpm: number | null;
+  memo: string | null;
 }
 
 export interface EntryQuery {
@@ -1287,6 +1315,7 @@ export const api = {
   listEntries: (q: EntryQuery = {}) => call<EntryList>('entries.list', q),
   saveEntry: (p: EntryInput) => call<number>('entries.save', p),
   deleteEntry: (id: number) => call<true>('entries.delete', { id }),
+  listSplits: (entryId: number) => call<SplitLine[]>('entrySplits.list', { entryId }),
   summary: (from: string, to: string, basis?: Basis) => call<Summary>('entries.summary', { from, to, basis }),
 
   search: (q: string) => call<SearchResults>('search.all', { q }),
