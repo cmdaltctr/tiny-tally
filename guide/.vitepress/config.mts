@@ -27,16 +27,17 @@ export default defineConfig({
   ],
   themeConfig: {
     logo: '/icon.png',
+    // The logo and title lead back to the app's page on the main site.
+    logoLink: { link: 'https://apps.tarwin.art/tiny-tally/', target: '_self' },
     siteTitle: 'Tiny Tally',
     nav: [
-      { text: 'Guide', link: '/getting-started' },
       { text: 'Download', link: 'https://apps.tarwin.art/tiny-tally/' },
     ],
     sidebar: [
       {
         text: 'Start here',
         items: [
-          { text: 'Getting started', link: '/getting-started' },
+          { text: 'Getting started', link: '/' },
           { text: 'Your books file', link: '/your-books-file' },
           { text: 'Countries', link: '/countries' },
         ],
